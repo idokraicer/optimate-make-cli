@@ -52,10 +52,21 @@ Full setup steps (including how to get a Make.com API token) are in the plugin's
 
 ## Setup
 
-The API token is stored once for the current OS user at `~/.make-fixer/.env`
-(inside the Windows user profile on Windows) and works from any directory. Bun
-stores the globally installed executable separately; projects do not need a
-local token or `.env` entry.
+Make API tokens are bound to one organization, so a user has one token per
+organization they work in. `make-fixer login` stores each in the OS credential
+store (index: `~/.make-fixer/api-tokens.json`) and every command picks the token
+of the scenario's organization automatically, in that organization's zone (a
+scoped token works only in its own org and zone). `make-fixer tokens` lists them.
+Organization tokens cannot read the org-less app catalog route; `apps` falls back to
+the organization's catalog automatically. A
+legacy user-level token (reaches every org) is stored as `MAKE_API_TOKEN` in
+`~/.make-fixer/.env` and serves any organization without its own token. All of
+it works from any directory; projects do not need a local token or `.env` entry.
+
+If a command fails with 401/403 or "not found in any known zone" for a
+scenario, the user most likely has no token for that scenario's organization.
+Have them create one in that organization's Make settings and run
+`make-fixer login --org <organization URL>` in their own terminal.
 
 First run the read-only `make-fixer orgs` command. If it succeeds, preserve the
 working credentials. If authentication is missing, never ask the user to paste
@@ -72,7 +83,7 @@ user add the matching `--base-url`, such as `https://us1.make.com`, to the secur
 login command in their own terminal. Running login again updates the existing
 token.
 
-If a command fails with "MAKE_API_TOKEN not found", have the user repeat the
+If a command fails with "No Make.com API token found", have the user repeat the
 secure login flow in their own terminal. Diagnose network and Make zone/base URL
 errors separately instead of assuming credentials are missing.
 
@@ -82,7 +93,8 @@ All commands accept `-s <id-or-url>` to specify a scenario. URLs auto-detect the
 
 | Command | Description | Key Flags |
 |---------|-------------|-----------|
-| `login` | Save API token globally | `--token <token>` (required), `--base-url <url>` |
+| `login` | Save an API token (one per organization, OS keychain) | `--token <token>`, `--org <id-or-url>`, `--base-url <url>` |
+| `tokens` | List stored organization tokens | `remove <orgId>` |
 | `fetch` | Download blueprint to `blueprints/<id>.json` | `-s <id-or-url>` |
 | `analyze` | Quality report (no changes) | `--local` (use local file), `--json`, `--var <name>` (trace a variable) |
 | `fix` | Auto-fix issues (uses Claude API) | `--dry-run` (preview only), `--only <types>`, `--json` |
@@ -95,6 +107,7 @@ All commands accept `-s <id-or-url>` to specify a scenario. URLs auto-detect the
 | `orgs` | List all organizations the token can access | `--search <term>`, `--base-url <url>`, `--json` |
 | `teams` | List teams within an organization | `-o <orgId>` / `--from-url <url>`, `--search <term>`, `--json` |
 | `scenarios` | List scenarios for a team or organization | `-t <teamId>` / `-o <orgId>` / `--from-url <any-make-url>`, `--active`, `--folder`, `--search <term>`, `--limit`, `--json` |
+| `search` | Search every scenario blueprint (keys and values) in one org, or in every org the stored tokens reach | `--organization <id>` / `--from-url <url>` / `--all-orgs`, `--query` / `--regex` / `--field`+`--value`, `--human` |
 | `executions` | List recent executions for a scenario (or fetch one) | `-s <id-or-url>`, `--id <rawExecutionId>`, `--bundles` (every module's real input/output via Make MCP — see the make-execution-data skill), `--module <ids>`, `--no-consent`, `--include-input` (retained webhook request when safely matched), `--failed`, `--status success\|incomplete\|error\|failed`, `--limit`, `--from <date>`, `--to <date>`, `--since 30m\|2h\|7d\|1mo`, `--json`, `--compact`, `--output <file>` |
 | `failures` | Scan an entire team/org for recently failed executions | `-t <teamId>` / `-o <orgId>` / `--from-url <url>`, `--since 1h\|24h\|7d\|30d`, `--limit <n>` (per scenario), `--include-paused`, `--json` |
 

@@ -29,10 +29,16 @@ This links a `make-fixer` binary into Bun's bin directory (`~/.bun/bin` on
 macOS/Linux, `%USERPROFILE%\.bun\bin` on Windows), which Bun's installer adds to
 your `PATH`. Open a new terminal if `make-fixer` isn't found immediately.
 
-**3. Authenticate with your Make.com API token**
+**3. Authenticate with your Make.com API tokens**
+
+Make issues API tokens bound to one organization. Create a token in each
+organization you work in, then log in once per token (run it in your own
+terminal; it prompts for the token):
 
 ```bash
-make-fixer login --token <your-token>
+make-fixer login                                                       # detects the org when it can
+make-fixer login --org https://eu1.make.com/organization/<ORG_ID>/dashboard   # or name it explicitly
+make-fixer tokens                                                      # list stored org tokens
 ```
 
 ### Claude Code Plugin (optional)
@@ -93,7 +99,9 @@ make-fixer executions -s <scenario-id> --id <execution-id> \
 
 | Command | Description |
 |---------|-------------|
-| `login` | Save your Make.com API token globally |
+| `login` | Save a Make.com API token (one per organization) |
+| `tokens` | List stored organization tokens; `tokens remove <orgId>` deletes one |
+| `search` | Search scenario blueprints in an org (`--organization`) or in every reachable org (`--all-orgs`) |
 | `fetch` | Download a scenario blueprint |
 | `analyze` | Run checks and report issues |
 | `edit` | AI-powered blueprint editing |
@@ -157,11 +165,19 @@ MAKE_FIXER_NO_UPDATE=1         # disable the auto-update check entirely
 
 ## Configuration
 
-Your API token is stored at `~/.make-fixer/.env`. No local `.env` file is needed.
+Organization tokens are stored in the OS credential store (macOS Keychain,
+libsecret, Windows Credential Manager), one per organization, with a non-secret
+index at `~/.make-fixer/api-tokens.json`. Every command picks the token of the
+scenario's organization automatically.
+
+A legacy user-level token (one token for every organization) still works: login
+detects it and saves it as `MAKE_API_TOKEN` in `~/.make-fixer/.env`, where it is
+used for any organization without a token of its own. Set `MAKE_API_TOKEN=` (empty)
+for one command to use organization tokens only. No local `.env` file is needed.
 
 ```bash
-# Custom base URL (default: https://eu1.make.com)
-make-fixer login --token <token> --base-url https://us1.make.com
+# Organization in another zone (default: https://eu1.make.com)
+make-fixer login --org <ORG_ID> --base-url https://us1.make.com
 ```
 
 ## License

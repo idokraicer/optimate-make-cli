@@ -1,6 +1,6 @@
 {
   "name": "optimate-make-cli",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "CLI to fetch, analyze, edit, build, and push Make.com scenario blueprints",
   "type": "module",
   "bin": {
@@ -10,7 +10,7 @@
     "start": "bun src/cli.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
-    "postinstall": "echo '\n  make-fixer installed successfully!\n\n  Get started:\n    make-fixer login --token <your-make-api-token>\n\n  Claude Code plugin (optional):\n    claude plugin marketplace add idokraicer/optimate-plugins\n    claude plugin install make-fixer@optimate-plugins\n'",
+    "postinstall": "echo '\n  make-fixer installed successfully!\n\n  Get started:\n    make-fixer login   (once per Make organization)\n\n  Claude Code plugin (optional):\n    claude plugin marketplace add idokraicer/optimate-plugins\n    claude plugin install make-fixer@optimate-plugins\n'",
     "sync-skills": "bun scripts/sync-plugin-skills.ts",
     "check-skills": "bun scripts/sync-plugin-skills.ts --check"
   },
