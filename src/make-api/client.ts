@@ -34,9 +34,17 @@ import {
   type ScenarioInterface,
 } from "./scenario-runner";
 import { sanitizeForIndex } from "../search/search-index";
+import { candidateTokens, fallbackCandidates, tokenForOrganization, type CredentialSet } from "./org-tokens";
 
 export interface MakeApiConfig {
-  token: string;
+  /** A single token. Optional when `credentials` is given. */
+  token?: string;
+  /**
+   * Per-organization tokens plus an optional user-level fallback. The client switches to the
+   * organization's token once it knows the organization, and while it does not, retries failed
+   * GETs with the other tokens stored for this zone.
+   */
+  credentials?: CredentialSet;
   baseUrl: string;
   organizationId?: number;
   coordinator?: RequestCoordinatorLike;
@@ -98,12 +106,20 @@ export class MakeApiClient {
   private coordinator?: RequestCoordinatorLike;
   private documentedRpm: number | null = null;
   private organizationDetailsLoaded = false;
+  private credentials?: CredentialSet;
+  /** True once the token is the organization's own token, so no fallback is needed. */
+  private tokenPinned = false;
 
   constructor(config: MakeApiConfig) {
-    this.token = config.token;
     this.baseUrl = config.baseUrl.replace(/\/+$/, "");
+    this.credentials = config.credentials;
+    this.token = config.token
+      ?? (config.credentials ? candidateTokens(config.credentials, this.baseUrl)[0] : undefined)
+      ?? config.credentials?.orgTokens[0]?.token
+      ?? "";
     this.organizationId = config.organizationId ?? "unknown";
     this.coordinator = config.coordinator;
+    if (config.organizationId != null) this.useOrganization(config.organizationId);
   }
 
   getBlueprintUrl(scenarioId: number): string {
@@ -163,6 +179,42 @@ export class MakeApiClient {
       organizationId?: number | "unknown";
     } = {},
   ): Promise<Response> {
+    const res = await this.send(url, init, context);
+    const method = (init.method ?? "GET").toUpperCase();
+    if (
+      !this.credentials
+      || this.tokenPinned
+      || method !== "GET"
+      || ![401, 403, 404].includes(res.status)
+    ) {
+      return res;
+    }
+    // The organization is not known yet (or has no token of its own): an
+    // organization-scoped token is refused outside its organization (403 IM002) and
+    // outside its zone (401 SC401), so try the other stored tokens, each in its own zone.
+    const original = { token: this.token, baseUrl: this.baseUrl };
+    const target = new URL(String(url));
+    for (const candidate of fallbackCandidates(this.credentials, this.baseUrl)) {
+      if (candidate.token === original.token && candidate.baseUrl === original.baseUrl) continue;
+      const candidateUrl = new URL(target.pathname + target.search, candidate.baseUrl);
+      this.token = candidate.token;
+      const retry = await this.send(candidateUrl, init, context);
+      if (retry.ok) {
+        this.baseUrl = candidate.baseUrl;
+        return retry;
+      }
+    }
+    this.token = original.token;
+    return res;
+  }
+
+  private async send(
+    url: string | URL,
+    init: RequestInit,
+    context: Partial<Omit<RequestContext, "bucket">> & {
+      organizationId?: number | "unknown";
+    },
+  ): Promise<Response> {
     const headers = new Headers(init.headers);
     for (const [name, value] of Object.entries(this.headers())) headers.set(name, value);
     const parsed = new URL(String(url));
@@ -185,6 +237,20 @@ export class MakeApiClient {
   }
 
   private useOrganization(organizationId: number): void {
+    if (this.credentials) {
+      const orgToken = this.credentials.orgTokens.find((t) => t.organizationId === organizationId)?.token;
+      const entry = this.credentials.orgTokens.find((t) => t.organizationId === organizationId);
+      if (orgToken && entry) {
+        this.token = orgToken;
+        this.tokenPinned = true;
+        // An organization lives in exactly one zone, and its scoped token only works there.
+        this.baseUrl = entry.baseUrl.replace(/\/+$/, "");
+      } else {
+        const fallback = tokenForOrganization(this.credentials, organizationId);
+        if (fallback) this.token = fallback;
+        this.tokenPinned = false;
+      }
+    }
     if (this.organizationId !== organizationId) {
       this.documentedRpm = null;
       this.organizationDetailsLoaded = false;
@@ -411,12 +477,47 @@ export class MakeApiClient {
 
     const res = await this.request(url);
     if (!res.ok) {
-      throw new Error(`Make API error ${res.status}: ${await res.text()}`);
+      const body = await res.text();
+      // Organization-scoped tokens are refused on /imt/apps-meta (SC403 "Organization-bound
+      // request can't be used outside of the Organization Context"); /imt/apps with an
+      // organizationId serves the same catalog to them.
+      const organizationId = this.catalogOrganizationId();
+      if (res.status === 403 && /Organization-bound|Organization Context/i.test(body) && organizationId) {
+        return await this.fetchAppsForOrganization(organizationId);
+      }
+      throw new Error(`Make API error ${res.status}: ${body}`);
     }
 
     const data = await res.json();
     const raw = Array.isArray(data.apps) ? data.apps : [];
     return raw.map((app: unknown) => MakeAppSchema.parse(app));
+  }
+
+  /** The organization the current token is bound to, if known. */
+  private catalogOrganizationId(): number | undefined {
+    if (typeof this.organizationId === "number") return this.organizationId;
+    return this.credentials?.orgTokens.find((t) => t.token === this.token)?.organizationId;
+  }
+
+  private async fetchAppsForOrganization(organizationId: number): Promise<MakeApp[]> {
+    const res = await this.request(
+      `${this.baseUrl}/api/v2/imt/apps?organizationId=${organizationId}`,
+      {},
+      { organizationId },
+    );
+    if (!res.ok) {
+      throw new Error(`Make API error ${res.status}: ${await res.text()}`);
+    }
+    const data = await res.json();
+    const raw = Array.isArray(data.apps) ? data.apps : [];
+    // /imt/apps also lists retired versions (public: false) that /imt/apps-meta hides, and
+    // reports version as a semver string ("2.30.5"); module routes take the major.
+    return raw
+      .filter((app: any) => app.public !== false)
+      .map((app: any) => MakeAppSchema.parse({
+        ...app,
+        version: typeof app.version === "number" ? app.version : parseInt(String(app.version), 10) || 1,
+      }));
   }
 
   async fetchAppModules(appName: string, version: number): Promise<AppModule[]> {

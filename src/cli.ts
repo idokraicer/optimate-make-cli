@@ -25,6 +25,7 @@ import { registerMcpCommand } from "./commands/mcp";
 import { createMcpAuth } from "./mcp/default-auth";
 import { fetchExecutionData } from "./mcp/execution-data";
 import { GrantStore } from "./mcp/grant-store";
+import { OrgTokenStore, candidateTokens, type CredentialSet } from "./make-api/org-tokens";
 import { sanitizeForIndex } from "./search/search-index";
 import { getDefaultOwnershipStore, type OwnershipStore } from "./probes/ownership-store";
 import { walkModules } from "./utils/blueprint-traversal";
@@ -107,9 +108,10 @@ Common workflows:
 // --- login command ---
 program
   .command("login")
-  .description("Save your Make.com API token globally to ~/.make-fixer/.env (no local .env needed)")
+  .description("Save a Make.com API token (organization-scoped tokens go to the OS keychain, one per organization)")
   .option("--token <token>", "API token (will prompt if not provided)")
-  .option("--base-url <url>", "Make.com base URL (default: https://eu1.make.com)")
+  .option("--org <id-or-url>", "Organization the token belongs to: org ID or any Make.com URL in that org (auto-detected when possible)")
+  .option("--base-url <url>", "Make.com zone URL (default: https://eu1.make.com)")
   .action(async (opts) => {
     let token = opts.token;
 
@@ -119,6 +121,7 @@ program
         process.stdin.once("data", (data) => resolve(data.toString().trim()));
         process.stdin.resume();
       });
+      process.stdin.pause();
     }
 
     if (!token) {
@@ -126,18 +129,62 @@ program
       process.exit(1);
     }
 
-    await ensureDir(GLOBAL_CONFIG_DIR);
-    const envFile = Bun.file(GLOBAL_ENV_PATH);
-    let content = (await envFile.exists()) ? await envFile.text() : "";
-
-    content = setEnvVar(content, "MAKE_API_TOKEN", token);
-    if (opts.baseUrl) {
-      content = setEnvVar(content, "MAKE_BASE_URL", opts.baseUrl);
+    try {
+      await loginWithToken(token, { org: opts.org, baseUrl: opts.baseUrl });
+    } catch (error) {
+      console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+      process.exit(1);
     }
+  })
+  .addHelpText(
+    "after",
+    `
+Make issues API tokens bound to one organization. Run login once per organization;
+each token is stored in the OS keychain and used automatically for that org.
+A legacy user-level token (reaches every org) is stored as MAKE_API_TOKEN in
+~/.make-fixer/.env and used for orgs that have no token of their own.
 
-    await Bun.write(GLOBAL_ENV_PATH, content);
-    console.log(`Saved API token to global config: ${GLOBAL_ENV_PATH}`);
-    console.log("All make-fixer commands will use this token automatically. No local .env file is needed.");
+Examples:
+  make-fixer login                                             # prompt, auto-detect the org
+  make-fixer login --org https://eu1.make.com/organization/123/dashboard
+  make-fixer login --org 123 --base-url https://us1.make.com
+  make-fixer tokens                                            # list stored org tokens
+`,
+  );
+
+// --- tokens command ---
+const tokensCommand = program
+  .command("tokens")
+  .description("List or remove stored organization-scoped API tokens")
+  .action(async () => {
+    const entries = await new OrgTokenStore().list();
+    const globalEnv = await loadGlobalEnv();
+    const hasDefault = Boolean(process.env.MAKE_API_TOKEN !== undefined ? process.env.MAKE_API_TOKEN : globalEnv.MAKE_API_TOKEN);
+    if (entries.length === 0) {
+      console.log("No organization tokens stored. Add one with: make-fixer login");
+    } else {
+      console.log(`\n${entries.length} organization token(s):\n`);
+      for (const e of entries) {
+        console.log(`  #${e.organizationId}  ${e.organizationName ?? "(unknown name)"}  [${zoneLabel(e.baseUrl)}]`);
+      }
+      console.log("");
+    }
+    console.log(hasDefault
+      ? "A user-level token (MAKE_API_TOKEN) is also set and is used for any other organization."
+      : "No user-level token (MAKE_API_TOKEN) is set; only the organizations above are reachable.");
+  });
+
+tokensCommand
+  .command("remove <orgId>")
+  .description("Delete the stored token for an organization")
+  .action(async (orgId: string) => {
+    const id = Number(orgId);
+    if (!Number.isInteger(id) || id <= 0) {
+      console.error(`Error: "${orgId}" is not a valid organization ID.`);
+      process.exit(1);
+    }
+    const deleted = await new OrgTokenStore().delete(id);
+    console.log(deleted ? `Removed the token for organization ${id}.` : `No token was stored for organization ${id}.`);
   });
 
 // --- update command ---
@@ -181,6 +228,10 @@ registerInspectCommand(program, {
 
 registerSearchCommand(program, {
   createClient: createClientOrThrow,
+  listOrganizations: async () => (await listAllOrganizations()).flatMap((org) => {
+    const baseUrl = orgZone(org);
+    return baseUrl ? [{ id: Number(org.id), name: org.name ?? null, baseUrl }] : [];
+  }),
   parseMakeUrl,
   cliVersion: pkg.version,
 });
@@ -779,8 +830,7 @@ program
   .option("--base-url <url>", "Make.com base URL (default: https://eu1.make.com)")
   .option("--json", "Output as JSON")
   .action(async (opts) => {
-    const client = await createClient(opts.baseUrl);
-    let orgs = await client.listOrganizations();
+    let orgs = await listAllOrganizations(opts.baseUrl);
 
     if (opts.search) {
       const q = opts.search.toLowerCase();
@@ -803,10 +853,12 @@ program
   .addHelpText(
     "after",
     `
-Lists every organization the configured token can access. Each row shows the orgId
-(pass to other commands via -o) and the zone (each org lives in exactly one zone).
+Lists every organization the configured tokens can access: each stored
+organization token's org, plus whatever the user-level token (if any) reaches.
+Each row shows the orgId (pass to other commands via -o) and the zone (each org
+lives in exactly one zone).
 
-Note: the token only sees orgs in zones where it was issued. If you have orgs in
+Note: a user-level token only sees orgs in zones where it was issued. If you have orgs in
 multiple zones (eu1, eu2, us1, us2), re-run with --base-url to inspect each zone.
 
 Examples:
@@ -1406,23 +1458,184 @@ async function createClient(baseUrlOverride?: string): Promise<MakeApiClient> {
 }
 
 async function createClientOrThrow(baseUrlOverride?: string): Promise<MakeApiClient> {
-  const { token, preferred } = await resolveCredentialsOrThrow();
-  return new MakeApiClient({ token, baseUrl: baseUrlOverride ?? preferred });
+  const { credentials, preferred } = await resolveCredentialsOrThrow();
+  return new MakeApiClient({ credentials, baseUrl: baseUrlOverride ?? preferred });
 }
 
-async function resolveCredentialsOrThrow(): Promise<{ token: string; preferred: string }> {
+async function resolveCredentialsOrThrow(): Promise<{ credentials: CredentialSet; preferred: string }> {
   const globalEnv = await loadGlobalEnv();
-  const token = process.env.MAKE_API_TOKEN || globalEnv.MAKE_API_TOKEN;
-  if (!token) {
+  // An explicitly empty MAKE_API_TOKEN env var switches the saved user-level token off,
+  // so only organization tokens are used.
+  const defaultToken = (process.env.MAKE_API_TOKEN !== undefined
+    ? process.env.MAKE_API_TOKEN
+    : globalEnv.MAKE_API_TOKEN) || undefined;
+  const orgTokens = await loadOrgTokensSafely();
+  if (!defaultToken && orgTokens.length === 0) {
     throw new InspectInputError("Unable to inspect scenario.", [
-      "Error: MAKE_API_TOKEN not found. Run: make-fixer login --token <your-token>",
-      "This saves the token globally to ~/.make-fixer/.env — do NOT create a local .env file.",
+      "Error: No Make.com API token found (MAKE_API_TOKEN not found, no organization tokens stored). Run: make-fixer login",
+      "Tokens are saved globally (OS keychain / ~/.make-fixer) — do NOT create a local .env file.",
     ]);
   }
   return {
-    token,
-    preferred: process.env.MAKE_BASE_URL || globalEnv.MAKE_BASE_URL || "https://eu1.make.com",
+    credentials: {
+      defaultToken,
+      orgTokens: orgTokens.map(({ organizationId, baseUrl, token }) => ({ organizationId, baseUrl, token })),
+    },
+    preferred: preferredZone(process.env.MAKE_BASE_URL || globalEnv.MAKE_BASE_URL, defaultToken, orgTokens),
   };
+}
+
+/**
+ * The zone to start in. Without a user-level token, a configured zone that no stored
+ * organization token belongs to is useless, so start in an org token's zone instead.
+ */
+function preferredZone(configured: string | undefined, defaultToken: string | undefined, orgTokens: Array<{ baseUrl: string }>): string {
+  const zone = configured || "https://eu1.make.com";
+  if (defaultToken || orgTokens.length === 0) return zone;
+  const inZone = orgTokens.some((t) => zoneLabel(t.baseUrl) === zoneLabel(zone));
+  return inZone ? zone : orgTokens[0].baseUrl;
+}
+
+async function loadOrgTokensSafely() {
+  try {
+    return await new OrgTokenStore().loadAll();
+  } catch (error) {
+    console.error(`Warning: could not read organization tokens from the OS keychain: ${error instanceof Error ? error.message : String(error)}`);
+    return [];
+  }
+}
+
+/** Union of the orgs every stored token can see, deduplicated by ID. */
+async function listAllOrganizations(baseUrlOverride?: string): Promise<any[]> {
+  const { credentials, preferred } = await resolveCredentialsOrThrow();
+  const byId = new Map<number, any>();
+  if (credentials.defaultToken) {
+    const client = new MakeApiClient({ token: credentials.defaultToken, baseUrl: baseUrlOverride ?? preferred });
+    for (const org of await client.listOrganizations()) byId.set(Number(org.id), org);
+  }
+  for (const entry of await new OrgTokenStore().list()) {
+    if (baseUrlOverride && zoneLabel(entry.baseUrl) !== zoneLabel(baseUrlOverride)) continue;
+    if (byId.has(entry.organizationId)) continue;
+    byId.set(entry.organizationId, {
+      id: entry.organizationId,
+      name: entry.organizationName,
+      zone: `${zoneLabel(entry.baseUrl)}.make.com`,
+    });
+  }
+  return [...byId.values()].sort((a, b) => Number(a.id) - Number(b.id));
+}
+
+/**
+ * Save a token. A token that lists several organizations is a legacy user-level token
+ * (MAKE_API_TOKEN). Otherwise it is stored in the keychain for its one organization,
+ * found from --org, from the token's own /organizations listing, or by asking for --org.
+ */
+async function loginWithToken(token: string, opts: { org?: string; baseUrl?: string }): Promise<void> {
+  const globalEnv = await loadGlobalEnv();
+  const preferred = normalizeMakeBaseUrl(opts.baseUrl ?? process.env.MAKE_BASE_URL ?? globalEnv.MAKE_BASE_URL ?? "https://eu1.make.com");
+
+  let target: { organizationId?: number; teamId?: number; baseUrl?: string } = {};
+  if (opts.org) {
+    const parsed = parseMakeUrl(opts.org);
+    if (parsed.baseUrl) {
+      target = { organizationId: parsed.organizationId, teamId: parsed.teamId, baseUrl: parsed.baseUrl };
+      if (!target.organizationId && !target.teamId) {
+        throw new Error(`Could not find an organization or team ID in "${opts.org}".`);
+      }
+    } else {
+      const id = Number(opts.org);
+      if (!Number.isInteger(id) || id <= 0) throw new Error(`"${opts.org}" is not an organization ID or Make.com URL.`);
+      target = { organizationId: id, baseUrl: opts.baseUrl ? preferred : undefined };
+    }
+  }
+
+  const zones = target.baseUrl
+    ? [normalizeMakeBaseUrl(target.baseUrl)]
+    : [preferred, ...KNOWN_ZONES.filter((z) => z !== preferred)];
+
+  // No --org: ask the token which organizations it reaches.
+  if (!target.organizationId && !target.teamId) {
+    for (const baseUrl of zones) {
+      const client = new MakeApiClient({ token, baseUrl });
+      let orgs: any[];
+      try {
+        orgs = await client.listOrganizations();
+      } catch {
+        continue;
+      }
+      if (orgs.length > 1) {
+        await saveDefaultToken(token, opts.baseUrl);
+        console.log(`This is a user-level token: it reaches ${orgs.length} organizations.`);
+        console.log("Make recommends replacing it with one organization-scoped token per org (make-fixer login --org <url>).");
+        return;
+      }
+      if (orgs.length === 1) {
+        const org = orgs[0];
+        await saveOrgToken(token, Number(org.id), org.name ?? null, orgZone(org) ?? baseUrl);
+        return;
+      }
+    }
+    throw new Error(
+      "Could not detect which organization this token belongs to. Re-run with --org <organization URL or ID>, "
+      + "e.g. make-fixer login --org https://eu1.make.com/organization/123/dashboard",
+    );
+  }
+
+  for (const baseUrl of zones) {
+    const client = new MakeApiClient({ token, baseUrl });
+    let organizationId = target.organizationId;
+    if (!organizationId && target.teamId) {
+      try {
+        const team = await client.fetchTeam(target.teamId);
+        organizationId = Number(team.organizationId ?? team.organization?.id ?? team.organization_id);
+      } catch {
+        continue;
+      }
+      if (!Number.isInteger(organizationId) || organizationId <= 0) continue;
+    }
+    try {
+      const org = await client.fetchOrganization(organizationId!);
+      await saveOrgToken(token, organizationId!, org.name ?? null, orgZone(org) ?? baseUrl);
+      return;
+    } catch {
+      // The token may lack organizations:read; when the zone is certain, still save it.
+      if (zones.length === 1 && organizationId) {
+        console.error(`Warning: could not read organization ${organizationId} with this token; saving it anyway.`);
+        await saveOrgToken(token, organizationId, null, baseUrl);
+        return;
+      }
+    }
+  }
+  throw new Error(
+    "This token could not reach that organization in any known zone. Check the token, or pass a full Make.com URL to --org.",
+  );
+}
+
+function orgZone(org: any): string | undefined {
+  const zone = typeof org?.zone === "string" ? org.zone : undefined;
+  if (!zone) return undefined;
+  const url = zone.startsWith("http") ? zone : `https://${zone}`;
+  try {
+    return normalizeMakeBaseUrl(url);
+  } catch {
+    return undefined;
+  }
+}
+
+async function saveOrgToken(token: string, organizationId: number, organizationName: string | null, baseUrl: string) {
+  await new OrgTokenStore().set({ organizationId, organizationName, baseUrl, token, savedAt: Date.now() });
+  console.log(`Saved the API token for organization ${organizationId}${organizationName ? ` (${organizationName})` : ""} [${zoneLabel(baseUrl)}] to the OS keychain.`);
+  console.log("make-fixer uses it automatically for that organization. Run login again for each other organization.");
+}
+
+async function saveDefaultToken(token: string, baseUrl?: string) {
+  await ensureDir(GLOBAL_CONFIG_DIR);
+  const envFile = Bun.file(GLOBAL_ENV_PATH);
+  let content = (await envFile.exists()) ? await envFile.text() : "";
+  content = setEnvVar(content, "MAKE_API_TOKEN", token);
+  if (baseUrl) content = setEnvVar(content, "MAKE_BASE_URL", baseUrl);
+  await Bun.write(GLOBAL_ENV_PATH, content);
+  console.log(`Saved API token to global config: ${GLOBAL_ENV_PATH}`);
 }
 
 async function resolveClient(
@@ -1442,10 +1655,10 @@ async function resolveClientOrThrow(
   baseUrlOverride?: string,
   teamId?: number,
 ): Promise<MakeApiClient> {
-  const { token, preferred } = await resolveCredentialsOrThrow();
+  const { credentials, preferred } = await resolveCredentialsOrThrow();
   // If the user passed a full URL, trust the zone from it — no discovery.
   if (baseUrlOverride) {
-    const client = new MakeApiClient({ token, baseUrl: baseUrlOverride });
+    const client = new MakeApiClient({ credentials, baseUrl: baseUrlOverride });
     if (teamId != null) {
       await client.discoverOrganizationForTeam(teamId);
     } else {
@@ -1454,8 +1667,8 @@ async function resolveClientOrThrow(
     return client;
   }
 
-  const baseUrl = await resolveZoneOrThrow(scenarioId, token, preferred);
-  const client = new MakeApiClient({ token, baseUrl });
+  const baseUrl = await resolveZoneOrThrow(scenarioId, credentials, preferred);
+  const client = new MakeApiClient({ credentials, baseUrl });
   if (teamId != null) {
     await client.discoverOrganizationForTeam(teamId);
   } else {
@@ -1477,7 +1690,7 @@ function exitLegacyResolutionError(error: unknown): never {
 
 async function resolveZoneOrThrow(
   scenarioId: number,
-  token: string,
+  credentials: CredentialSet,
   preferred: string,
 ): Promise<string> {
   const cache = await loadZoneCache();
@@ -1488,7 +1701,11 @@ async function resolveZoneOrThrow(
   let firstAuthError: { status: number; body: string } | null = null;
 
   for (const baseUrl of tryOrder) {
-    const result = await probeScenario(scenarioId, token, baseUrl);
+    let result: Awaited<ReturnType<typeof probeScenario>> = { ok: false, status: 0, body: "no token for this zone" };
+    for (const token of candidateTokens(credentials, baseUrl)) {
+      result = await probeScenario(scenarioId, token, baseUrl);
+      if (result.ok) break;
+    }
     if (result.ok) {
       if (baseUrl !== preferred) {
         console.error(
@@ -1507,12 +1724,14 @@ async function resolveZoneOrThrow(
   if (firstAuthError) {
     throw new InspectInputError("Unable to inspect scenario.", [
       `Error: Make API returned 401 Unauthorized for scenario ${scenarioId} in every zone tried (${KNOWN_ZONES.map(zoneLabel).join(", ")}).`,
-      "Your token is likely invalid or scoped to a zone not in the known list. Re-run: make-fixer login --token <token> --base-url <your-zone-url>",
+      "Your token is likely invalid, scoped to another organization, or for a zone not in the known list.",
+      "Save a token for the scenario's organization: make-fixer login --org <organization URL>  (see: make-fixer tokens)",
     ]);
   }
 
   throw new InspectInputError("Unable to inspect scenario.", [
-    `Error: Scenario ${scenarioId} not found in any known zone (${KNOWN_ZONES.map(zoneLabel).join(", ")}).`,
+    `Error: Scenario ${scenarioId} not found in any known zone (${KNOWN_ZONES.map(zoneLabel).join(", ")}) with the stored tokens.`,
+    "If it belongs to an organization without a stored token, add one: make-fixer login --org <organization URL>  (see: make-fixer tokens)",
     `Pass the full Make.com URL instead of the bare ID (e.g. https://eu2.make.com/<team>/scenarios/${scenarioId}/edit) to skip discovery.`,
   ]);
 }

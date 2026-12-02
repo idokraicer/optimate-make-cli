@@ -19,6 +19,8 @@ type ParsedMakeUrl = {
 
 type SearchDependencies = {
   createClient: (baseUrl?: string) => Promise<MakeApiClient>;
+  /** Every organization the stored tokens reach, for --all-orgs. */
+  listOrganizations?: () => Promise<Array<{ id: number; name?: string | null; baseUrl: string }>>;
   parseMakeUrl: (input: string) => ParsedMakeUrl;
   cliVersion: string;
   indexRoot?: string;
@@ -31,6 +33,7 @@ export function registerSearchCommand(program: Command, dependencies: SearchDepe
     .description("Search every scenario blueprint in an organization")
     .option("--from-url <url>", "Resolve the organization and Make.com zone from any Make.com URL")
     .option("--organization <id>", "Organization ID")
+    .option("--all-orgs", "Search every organization the stored tokens reach (first run indexes every scenario; later runs refetch only changed ones)")
     .option("--base-url <url>", "Make.com base URL (for example https://eu1.make.com)")
     .option("--query <text>", "Literal text matched against keys and values")
     .option("--regex <pattern>", "Regular expression matched against keys and values")
@@ -45,42 +48,54 @@ export function registerSearchCommand(program: Command, dependencies: SearchDepe
       ));
       try {
         const query = parseSearchQuery(opts);
+        const indexRoot = dependencies.indexRoot ?? join(homedir(), ".make-fixer", "search-index");
+        if (opts.allOrgs) {
+          if (opts.organization !== undefined || opts.fromUrl) {
+            throw new Error("Choose --all-orgs or --organization/--from-url, not both.");
+          }
+          if (!dependencies.listOrganizations) throw new Error("--all-orgs is not available.");
+          const organizations = await dependencies.listOrganizations();
+          const results: Array<Record<string, unknown>> = [];
+          const matches: Array<Record<string, unknown>> = [];
+          for (const org of organizations) {
+            try {
+              const client = await dependencies.createClient(org.baseUrl);
+              const data = await searchOrganization(client, org.id, query, indexRoot, Boolean(opts.fresh));
+              matches.push(...data.matches.map((m) => ({ organizationId: org.id, organizationName: org.name ?? null, ...m })));
+              results.push({
+                organizationId: org.id,
+                organizationName: org.name ?? null,
+                matchCount: data.matches.length,
+                searchedScenarioCount: data.searchedScenarioCount,
+                incomplete: data.incomplete,
+              });
+            } catch (error) {
+              const classified = classifySearchError(error);
+              results.push({ organizationId: org.id, organizationName: org.name ?? null, error: classified });
+            }
+          }
+          const data = {
+            organizations: results,
+            matches,
+            incomplete: results.some((r) => r.error || r.incomplete),
+          };
+          if (opts.human) {
+            emit(renderHumanAllOrgs(data));
+            return;
+          }
+          emit(successEnvelope("search", data, {
+            cliVersion: dependencies.cliVersion,
+            source: "organization_index",
+            verifiedAt: new Date().toISOString(),
+          }));
+          return;
+        }
+
         const parsed = opts.fromUrl ? dependencies.parseMakeUrl(opts.fromUrl) : {};
         const baseUrl = opts.baseUrl ?? parsed.baseUrl;
         const client = await dependencies.createClient(baseUrl);
         const organizationId = await resolveOrganizationId(client, opts.organization, parsed);
-        const listing = await client.listAllScenarios({ organizationId });
-        const clientBaseUrl = new URL(client.getScenarioUrl(1)).origin;
-        const zone = zoneFromBaseUrl(clientBaseUrl);
-        const indexRoot = dependencies.indexRoot ?? join(homedir(), ".make-fixer", "search-index");
-        const refreshed = await refreshSearchIndex(client, listing.scenarios, {
-          indexPath: join(indexRoot, zone, String(organizationId), "index.json"),
-          organizationId,
-          zone,
-          fresh: Boolean(opts.fresh),
-          concurrency: 2,
-          pruneMissing: listing.complete,
-        });
-        const matches = searchEntries(
-          refreshed.records.flatMap((record) => record.entries),
-          query,
-        );
-        const data = {
-          organizationId,
-          matches,
-          searchedScenarioCount: refreshed.records.length,
-          cacheHits: refreshed.cacheHits,
-          fetchedScenarioIds: refreshed.fetchedScenarioIds,
-          failedScenarioIds: refreshed.failedScenarioIds,
-          incomplete: refreshed.incomplete || !listing.complete,
-          listing: {
-            complete: listing.complete,
-            pagesFetched: listing.pages.length,
-            failedOffset: listing.failedOffset,
-            failedStatus: listing.failedStatus ?? null,
-            failure: listing.failure ?? null,
-          },
-        };
+        const { refreshed, ...data } = await searchOrganization(client, organizationId, query, indexRoot, Boolean(opts.fresh));
 
         if (opts.human) {
           emit(renderHumanSearch(data));
@@ -109,6 +124,67 @@ export function registerSearchCommand(program: Command, dependencies: SearchDepe
         process.exitCode = exitCodeFor(classified);
       }
     });
+}
+
+async function searchOrganization(
+  client: MakeApiClient,
+  organizationId: number,
+  query: SearchQuery,
+  indexRoot: string,
+  fresh: boolean,
+) {
+  const listing = await client.listAllScenarios({ organizationId });
+  // Read the zone after listing: an organization token moves the client to its org's zone.
+  const zone = zoneFromBaseUrl(new URL(client.getScenarioUrl(1)).origin);
+  const refreshed = await refreshSearchIndex(client, listing.scenarios, {
+    indexPath: join(indexRoot, zone, String(organizationId), "index.json"),
+    organizationId,
+    zone,
+    fresh,
+    concurrency: 2,
+    pruneMissing: listing.complete,
+  });
+  const matches = searchEntries(
+    refreshed.records.flatMap((record) => record.entries),
+    query,
+  );
+  return {
+    refreshed,
+    organizationId,
+    matches,
+    searchedScenarioCount: refreshed.records.length,
+    cacheHits: refreshed.cacheHits,
+    fetchedScenarioIds: refreshed.fetchedScenarioIds,
+    failedScenarioIds: refreshed.failedScenarioIds,
+    incomplete: refreshed.incomplete || !listing.complete,
+    listing: {
+      complete: listing.complete,
+      pagesFetched: listing.pages.length,
+      failedOffset: listing.failedOffset,
+      failedStatus: listing.failedStatus ?? null,
+      failure: listing.failure ?? null,
+    },
+  };
+}
+
+function renderHumanAllOrgs(data: {
+  organizations: Array<Record<string, any>>;
+  matches: Array<Record<string, any>>;
+}): string {
+  const lines: string[] = [];
+  for (const org of data.organizations) {
+    const label = `Organization ${org.organizationId}${org.organizationName ? ` (${org.organizationName})` : ""}`;
+    if (org.error) {
+      lines.push(`${label}: skipped — ${org.error.message}`);
+      continue;
+    }
+    lines.push(`${label}: ${org.matchCount} match(es)${org.incomplete ? " (incomplete)" : ""}`);
+    for (const match of data.matches.filter((m) => m.organizationId === org.organizationId)) {
+      const module = match.moduleId === null ? "" : ` module #${match.moduleId}`;
+      lines.push(`  #${match.scenarioId} ${match.scenarioName}${module} ${match.path}: ${match.snippet}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 export function parseSearchQuery(opts: {

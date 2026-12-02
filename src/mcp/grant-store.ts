@@ -115,7 +115,10 @@ function summarize(grant: McpGrant): GrantSummary {
   return summary;
 }
 
-export function fileIndex(path: string): IndexBackend {
+export function fileIndex<T = GrantSummary>(path: string): {
+  read(): Promise<T[]>;
+  write(entries: T[]): Promise<void>;
+} {
   return {
     async read() {
       const file = Bun.file(path);
@@ -127,7 +130,7 @@ export function fileIndex(path: string): IndexBackend {
         return [];
       }
     },
-    async write(entries) {
+    async write(entries: T[]) {
       await mkdir(dirname(path), { recursive: true });
       const temp = `${path}.${process.pid}.tmp`;
       await Bun.write(temp, `${JSON.stringify(entries, null, 2)}\n`);

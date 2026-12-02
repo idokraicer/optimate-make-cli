@@ -244,4 +244,50 @@ describe("search command", () => {
     }
     process.exitCode = 0;
   });
+
+  test("--all-orgs searches every reachable organization in its own zone and keeps going past failures", async () => {
+    const output: any[] = [];
+    const created: string[] = [];
+    const program = new Command().exitOverride();
+    const clientFor = (baseUrl: string) => ({
+      listAllScenarios: async ({ organizationId }: { organizationId: number }) => {
+        if (organizationId === 2) throw new Error("Make API list scenarios error 403: forbidden");
+        return {
+          scenarios: [{ id: organizationId * 10, name: `S${organizationId}`, teamId: 1, lastEdit: "now" }],
+          pages: [{ scenarios: [], pagination: null }],
+          complete: true,
+          failedOffset: null,
+        };
+      },
+      fetchBlueprint: async () => ({ blueprint: {
+        name: "x",
+        flow: [{ id: 1, module: "http:ActionSendData", mapper: { url: "https://fireberry.example" } }],
+      }, raw: {} }),
+      fetchNotes: async () => [],
+      getScenarioUrl: (id: number) => `${baseUrl}/api/v2/scenarios/${id}`,
+    });
+    registerSearchCommand(program, {
+      cliVersion: "test",
+      createClient: async (baseUrl) => {
+        created.push(String(baseUrl));
+        return clientFor(String(baseUrl)) as any;
+      },
+      listOrganizations: async () => [
+        { id: 1, name: "One", baseUrl: "https://eu1.make.com" },
+        { id: 2, name: "Two", baseUrl: "https://eu1.make.com" },
+        { id: 3, name: "Three", baseUrl: "https://us2.make.com" },
+      ],
+      parseMakeUrl: () => ({}),
+      indexRoot: mkdtempSync(join(tmpdir(), "make-fixer-all-orgs-")),
+      writeOutput: (value) => output.push(value),
+    });
+
+    await program.parseAsync(["search", "--all-orgs", "--query", "fireberry"], { from: "user" });
+
+    expect(created).toEqual(["https://eu1.make.com", "https://eu1.make.com", "https://us2.make.com"]);
+    const data = output[0].data;
+    expect(data.matches.map((m: any) => m.organizationId)).toEqual([1, 3]);
+    expect(data.organizations[1]).toMatchObject({ organizationId: 2, error: { code: "SCOPE_MISSING" } });
+    expect(data.incomplete).toBe(true);
+  });
 });
