@@ -15,6 +15,7 @@ the `fireberry:fireberry-query-v3` skill.
 | New search, list or lookup by field values | Query v3, formatted as below. |
 | Get one record by ID, create, update, delete | The `powerlink:*` connector module for that operation. |
 | Existing scenario calls `/api/query`, or a `powerlink:*` search uses the legacy query string | Flag it to the user as a migration item with the deadline. Migrate it when the user approves, in the path being changed, through the normal approval gates. Preserve matching, pagination, mappings and zero/multiple-match behavior. |
+| Existing Query Objects (`powerlink:plquery`) with a Fields list | Since 9 Dec 2026 it runs on Query v3: dropdowns return codes, linked `_` fields return empty. Read the Query Objects section of `references/app-gotchas.md` before touching it or anything it feeds. |
 | Unsure whether a `powerlink:*` search module calls the legacy endpoint | Say so; verify against a test run or current Fireberry/Make documentation before relying on it after the cutoff. |
 
 ## monday.com: standard connector operations first
