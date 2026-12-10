@@ -36,6 +36,31 @@ and its **label** in a separate `<field>name` field (`{{1.pcfStatusname}}`).
 - Don't infer the module's output from the raw Fireberry REST query, which returns labels. Check the
   module's `metadata.interface`.
 
+### Query Objects (`powerlink:plquery`) on Query v3 since 9 Dec 2026
+
+On 9 Dec 2026 Make moved Query Objects to Fireberry Query v3. When the module has a Fields list
+(`mapper.fields` is an array, or any string other than `"*"`, including `"*,accountid_x"`):
+
+- The list is ignored: every field comes back, plus `_id` and label companion fields.
+- Dropdowns return the **code**, not the label (`statuscode` "לקוח פעיל" → `2`). The label is in a
+  companion: `<field>name` for custom fields (`pcfsystemfield140name`), or the name without `code` for
+  system code fields (`statuscode` → `status`, `gendercode` → `gender`). Lookups still return the GUID.
+- Linked-record fields (names with `_`, e.g. `accountid_accountname`) come back **empty**, with no error.
+
+IDs, dates, filters, sort and the single empty bundle on no match are unchanged. Runs stay green, so the
+breakage is silent: filters and `util:Switcher`/`switch()`/`if()` comparing to label text stop matching,
+and labels sent to messages, notes, Sheets or HTTP bodies become numbers or empty.
+
+- Where a label is expected, map `{{ifempty(5.pcfXname; 5.pcfX)}}` (system fields:
+  `{{ifempty(5.status; 5.statuscode)}}`). Where a Fireberry dropdown field wants the code, map the raw field.
+- For linked-record data, add a second Query Objects on the related object filtered by its ID (no match
+  still returns one empty bundle, so the route continues), or use Query v3 with explicit related fields.
+  Don't rely on `_` fields from Query Objects.
+- To audit: `make-fixer search --organization <id> --query "powerlink:plquery"`, then check modules with
+  `mapper.fields` and everything downstream. To see whether a scenario changed, compare one run before and
+  one after with `make-fixer executions ... --bundles` (module output, not run status). A regex for bare
+  `5.pcfX` also flags already-fixed `ifempty(5.pcfXname; 5.pcfX)`; read the whole expression.
+
 ## Dates
 
 - There is no `startOfDay()`/`endOfDay()`. Build day boundaries as `{{formatDate(now; "YYYY-MM-DD")}}T00:00:00Z`
